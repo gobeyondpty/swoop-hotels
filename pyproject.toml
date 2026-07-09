@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "swoop-hotels"
+dynamic = ["version"]
+description = "Search Google Travel Hotels programmatically — a sibling package to swoop-flights. Real prices, typed results, no API key."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Beyond" }]
+keywords = ["google-hotels", "hotels", "travel", "rpc", "search", "prices", "swoop"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP",
+    "Typing :: Typed",
+]
+dependencies = [
+    "swoop-flights>=0.7.0",
+]
+
+[project.optional-dependencies]
+cli = ["swoop-flights[cli]>=0.7.0", "click>=8.2", "rich>=13.0"]
+
+[project.scripts]
+swoop-hotels = "swoop_hotels.cli:main"
+
+[project.urls]
+Repository = "https://github.com/gobeyondpty/swoop-hotels"
+Issues = "https://github.com/gobeyondpty/swoop-hotels/issues"
+"Upstream (swoop-flights)" = "https://github.com/saraswatayu/swoop"
+
+[tool.hatch.version]
+path = "swoop_hotels/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["swoop_hotels"]
+
+[tool.hatch.build.targets.sdist]
+include = ["swoop_hotels/", "README.md", "LICENSE"]
+
+[tool.pyright]
+pythonVersion = "3.10"
+typeCheckingMode = "basic"
+exclude = ["tests/"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: integration tests that hit the real Google Travel API (deselect with -m 'not live')",
+]
