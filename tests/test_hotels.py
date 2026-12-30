@@ -1184,6 +1184,34 @@ def test_callback_quoted_brackets_and_truncation():
     assert _extract_af_init_data(truncated + _af_init_data("good", payload)) == [("good", payload)]
 
 
+@pytest.mark.parametrize("source", ["room", "provider", "provider_with_fallback"])
+@pytest.mark.parametrize("label", ["ZZ$65", "TT$65"])
+@pytest.mark.parametrize("context", ["USD", None])
+def test_currency_conflict_without_total_rejects_before_price_fallback(source, label, context):
+    detail = _detail(context)
+    row = detail[2][2][0]
+    prices = [None] * 4 + [[label, None, 65], None]
+    fallback = [None] * 4 + [_price("US$73", 73), None]
+    if source == "room":
+        row[7] = [["Basic 10 Bed Male Dorm", None, [prices]]]
+        row[12] = fallback
+    else:
+        row[12] = prices
+        if source == "provider_with_fallback":
+            row.append(fallback)
+    with pytest.raises(SwoopParseError, match="currency"):
+        parse_hotel_prices_payload(detail, currency="USD")
+
+
+def test_room_price_falls_back_only_for_missing_amount():
+    detail = _detail("USD")
+    prices = [None] * 4 + [_price("US$0", 0), None]
+    detail[2][2][0][7] = [["Basic 10 Bed Male Dorm", None, [prices]]]
+    provider = parse_hotel_prices_payload(detail).providers[0]
+    assert provider.price == 0
+    assert provider.total_price == 130
+
+
 def test_explicit_currency_conflicts_in_hotel_and_provider_labels():
     data = _universal_payload()
     data[1][7]["441552390"][6][2][1][0] = "EUR 65"
@@ -1244,6 +1272,14 @@ def test_search_rejects_foreign_label_on_selected_card(monkeypatch, context, lab
     ScriptedClient(monkeypatch, _universal(seed))
     with pytest.raises(SwoopParseError, match="currency"):
         swoop_hotels.hotels("NY", max_price=70, **DATES)
+
+
+def test_lowercase_currency_before_slash_requires_adjacent_amount():
+    assert _price_value(["US$65 for all / fees included", None, 65], currency="USD") == 65
+    block = ["65 all/night", None, 65]
+    assert _price_value(block, currency="ALL") == 65
+    with pytest.raises(SwoopParseError, match="currency"):
+        _price_value(block, currency="USD")
 
 
 def test_currency_evidence_in_prose_without_requested_unit():

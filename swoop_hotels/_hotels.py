@@ -216,9 +216,11 @@ _CURRENCY_SYMBOLS = {
 }
 _SYMBOL_PATTERN = "|".join(re.escape(symbol) for symbol in _CURRENCY_SYMBOLS)
 # Consume the entire dollar prefix before matching codes or known symbols.
-# Lowercase codes need an amount, a slash or the end of the label after them.
+# Before a slash, require a preceding amount for lowercase codes ("65 all/night"
+# versus "for all / fees included").
 _LABEL_UNIT = re.compile(
-    r"(?<![A-Za-z])(?:[A-Za-z]+\$|[A-Z]{3}(?![A-Za-z])|[A-Za-z]{3}(?=\s*(?:[0-9]|/|$)))"
+    r"(?<![A-Za-z])(?:[A-Za-z]+\$|[A-Z]{3}(?![A-Za-z])|[A-Za-z]{3}(?=\s*(?:[0-9]|$)))"
+    r"|(?<=[0-9])\s*[A-Za-z]{3}(?=\s*/)"
     rf"|{_SYMBOL_PATTERN}"
 )
 
@@ -236,7 +238,7 @@ def _price_value(block: Any, *, currency: Optional[str] = None) -> Optional[int]
         return None
     match = _PRICE_LABEL.fullmatch(label.strip())
     for token in _LABEL_UNIT.finditer(label):
-        unit = token.group().upper()
+        unit = token.group().lstrip().upper()
         code = _CURRENCY_SYMBOLS.get(unit, unit)
         if code.endswith("$"):
             if currency:
@@ -1143,15 +1145,15 @@ def _filter_and_sort_hotels(
     return result
 
 
-def _provider_price_container(row: list[Any]) -> Any:
+def _provider_prices(
+    row: list[Any], *, currency: Optional[str],
+) -> tuple[Optional[int], Optional[int]]:
     for idx in (12, 13):
-        value = _safe_get(row, [idx])
-        if isinstance(value, list) and (
-            _price_value(_safe_get(value, [4])) is not None
-            or _price_value(_safe_get(value, [5])) is not None
-        ):
-            return value
-    return None
+        nightly = _price_value(_safe_get(row, [idx, 4]), currency=currency)
+        total = _price_value(_safe_get(row, [idx, 5]), currency=currency)
+        if nightly is not None or total is not None:
+            return nightly, total
+    return None, None
 
 
 def _parse_provider_row(
@@ -1162,24 +1164,24 @@ def _parse_provider_row(
     if not isinstance(name, str):
         return None
 
-    room = _safe_get(row, [7, 0])
-    price_container = _provider_price_container(row)
-    nightly = _safe_get(price_container, [4])
-    total = _safe_get(price_container, [5])
-    if isinstance(room, list):
-        room_nightly = _safe_get(room, [2, 0, 4])
-        room_total = _safe_get(room, [2, 0, 5])
-        nightly = room_nightly if _price_value(room_nightly) is not None else nightly
-        total = room_total if _price_value(room_total) is not None else total
-
     expected = currency or requested_currency
+    nightly, total = _provider_prices(row, currency=expected)
+    room = _safe_get(row, [7, 0])
+    if isinstance(room, list):
+        room_nightly = _price_value(_safe_get(room, [2, 0, 4]), currency=expected)
+        room_total = _price_value(_safe_get(room, [2, 0, 5]), currency=expected)
+        if room_nightly is not None:
+            nightly = room_nightly
+        if room_total is not None:
+            total = room_total
+
     provider_id = _safe_get(info, [1])
     room_name = _safe_get(room, [0])
     free_cancellation = _safe_get(room, [2, 0, 8])
     return HotelProvider(
         name=name,
-        price=_price_value(nightly, currency=expected),
-        total_price=_price_value(total, currency=expected),
+        price=nightly,
+        total_price=total,
         currency=currency,
         url=_normalize_url(_safe_get(info, [2])),
         logo_url=_first_image_url(_safe_get(info, [3])),
