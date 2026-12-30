@@ -1196,7 +1196,10 @@ def test_explicit_currency_conflicts_in_hotel_and_provider_labels():
     assert _price_value(["USD 100 EUR"]) is None
 
 
-@pytest.mark.parametrize("label", ["€65", "EUR 65 per night", "EUR 65", "65 EUR/night", "CA$65"])
+@pytest.mark.parametrize("label", [
+    "€65", "EUR 65 per night", "EUR 65", "65 EUR/night", "CA$65",
+    "TT$65", "ZZ$65", "ZZUS$65", "65 eur/night", "65 eur / night", "65 gbp / stay",
+])
 @pytest.mark.parametrize("context", ["USD", None])
 @pytest.mark.parametrize("source", ["card", "provider", "detail"])
 def test_currency_evidence_precedes_numeric_slots(label, context, source):
@@ -1219,7 +1222,9 @@ def test_currency_evidence_precedes_numeric_slots(label, context, source):
 @pytest.mark.parametrize(("symbol", "code"), [
     ("€", "EUR"), ("£", "GBP"), ("₹", "INR"), ("₪", "ILS"), ("₩", "KRW"),
     ("₽", "RUB"), ("฿", "THB"), ("₫", "VND"), ("CA$", "CAD"), ("A$", "AUD"),
-    ("US$", "USD"), ("MX$", "MXN"),
+    ("US$", "USD"), ("MX$", "MXN"), ("AU$", "AUD"), ("NZ$", "NZD"), ("HK$", "HKD"),
+    ("SG$", "SGD"), ("S$", "SGD"), ("TT$", "TTD"), ("JM$", "JMD"), ("RD$", "DOP"),
+    ("BBD$", "BBD"), ("EC$", "XCD"),
 ])
 def test_explicit_symbol_and_ambiguous_dollar(symbol, code):
     block = [f"from {symbol}65 per night", None, 65]
@@ -1229,18 +1234,23 @@ def test_explicit_symbol_and_ambiguous_dollar(symbol, code):
         _price_value(block, currency="USD" if code != "USD" else "CAD")
 
 
+@pytest.mark.parametrize("label", ["€65", "TT$65", "ZZ$65", "65 eur/night"])
 @pytest.mark.parametrize("context", [True, False])
-def test_search_rejects_foreign_label_on_selected_card(monkeypatch, context):
+def test_search_rejects_foreign_label_on_selected_card(monkeypatch, context, label):
     seed = _universal_payload()
     if not context:
         del seed[1][7]["404340221"]
-    seed[1][7]["441552390"][6][2][1] = ["€65", None, 65]
+    seed[1][7]["441552390"][6][2][1] = [label, None, 65]
     ScriptedClient(monkeypatch, _universal(seed))
     with pytest.raises(SwoopParseError, match="currency"):
         swoop_hotels.hotels("NY", max_price=70, **DATES)
 
 
 def test_currency_evidence_in_prose_without_requested_unit():
+    assert _price_value(["ZZ$65", None, 65]) is None
+    assert _price_value(["65 eur/night", None, 65], currency="EUR") == 65
+    assert _price_value(["65 per/night", None, 65], currency="USD") == 65
+    assert _price_value(["65 for / stay", None, 65], currency="USD") == 65
     assert _price_value(["USD 65 PER NIGHT", None, 65], currency="USD") == 65
     assert _price_value(["$65 including all taxes", None, 65], currency="USD") == 65
     for label in ("from€65", "eur 65 per night", "USD 65 / £50"):

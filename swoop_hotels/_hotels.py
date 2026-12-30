@@ -211,13 +211,14 @@ _CURRENCY_SYMBOLS = {
     "US$": "USD", "CA$": "CAD", "C$": "CAD", "A$": "AUD", "AU$": "AUD",
     "MX$": "MXN", "NZ$": "NZD", "HK$": "HKD", "NT$": "TWD", "R$": "BRL",
     "S$": "SGD", "SG$": "SGD", "AR$": "ARS", "CL$": "CLP", "CO$": "COP",
+    "TT$": "TTD", "JM$": "JMD", "RD$": "DOP", "BBD$": "BBD", "EC$": "XCD",
     "CN¥": "CNY", "JP¥": "JPY",
 }
 _SYMBOL_PATTERN = "|".join(re.escape(symbol) for symbol in _CURRENCY_SYMBOLS)
-# Mixed-case words in prose (e.g. "all taxes") are not ISO codes. Also
-# recognize lowercase codes directly before an amount or as a final suffix.
+# Consume the entire dollar prefix before matching codes or known symbols.
+# Lowercase codes need an amount, a slash or the end of the label after them.
 _LABEL_UNIT = re.compile(
-    r"(?<![A-Za-z])(?:[A-Z]{3}(?![A-Za-z])|[A-Za-z]{3}(?=\s*(?:[0-9]|$)))"
+    r"(?<![A-Za-z])(?:[A-Za-z]+\$|[A-Z]{3}(?![A-Za-z])|[A-Za-z]{3}(?=\s*(?:[0-9]|/|$)))"
     rf"|{_SYMBOL_PATTERN}"
 )
 
@@ -234,11 +235,15 @@ def _price_value(block: Any, *, currency: Optional[str] = None) -> Optional[int]
     if not isinstance(label, str):
         return None
     match = _PRICE_LABEL.fullmatch(label.strip())
-    if currency:
-        for unit in _LABEL_UNIT.findall(label):
-            code = _CURRENCY_SYMBOLS.get(unit, unit.upper())
-            if code != currency and (match or code in _CURRENCY_CODES):
-                raise SwoopParseError("Conflicting hotel price currency")
+    for token in _LABEL_UNIT.finditer(label):
+        unit = token.group().upper()
+        code = _CURRENCY_SYMBOLS.get(unit, unit)
+        if code.endswith("$"):
+            if currency:
+                raise SwoopParseError("Unknown hotel price currency")
+            return None
+        if currency and code != currency and (match or code in _CURRENCY_CODES):
+            raise SwoopParseError("Conflicting hotel price currency")
     if match and match["suffix"] and (match["code"] or match["symbol"]):
         return None
     for idx in (4, 2, 1):
