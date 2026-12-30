@@ -4,13 +4,13 @@ install-dev:
 	pip install -e ".[cli]" pytest
 
 test:
-	python -m pytest tests/ -v -m 'not live'
+	python -m pytest tests/ -v
 
 test-live:
 	python -m pytest tests/ -v -m 'live'
 
 test-all:
-	python -m pytest tests/ -v
+	python -m pytest -o addopts= tests/ -v
 
 typecheck:
 	pyright swoop_hotels

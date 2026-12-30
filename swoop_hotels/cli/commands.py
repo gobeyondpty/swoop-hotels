@@ -99,7 +99,10 @@ def _hotel_transport(*, timeout, retries, country, proxy) -> TransportConfig:
 
 
 def _hotel_error(ctx, err, exc) -> None:
-    from swoop.exceptions import SwoopHTTPError, SwoopParseError, SwoopRateLimitError
+    from swoop.exceptions import (
+        SwoopHTTPError, SwoopParseError, SwoopRateLimitError,
+        SwoopTransportError, SwoopUpstreamError,
+    )
 
     if isinstance(exc, ValueError):
         err.print(f"[red]Error: {exc}[/red]")
@@ -109,6 +112,12 @@ def _hotel_error(ctx, err, exc) -> None:
         ctx.exit(3)
     if isinstance(exc, SwoopHTTPError):
         err.print(f"[red]Google Hotels returned HTTP {exc.status_code}[/red]")
+        ctx.exit(3)
+    if isinstance(exc, SwoopTransportError):
+        err.print("[red]Google Hotels request failed in transit[/red]")
+        ctx.exit(3)
+    if isinstance(exc, SwoopUpstreamError):
+        err.print("[red]Google Hotels rejected the request[/red]")
         ctx.exit(3)
     if isinstance(exc, SwoopParseError):
         err.print("[red]Could not parse Google Hotels response[/red]")
@@ -120,7 +129,7 @@ def _hotel_error(ctx, err, exc) -> None:
 @click.argument("query", type=str)
 @click.argument("check_in", type=DATE)
 @click.argument("check_out", type=DATE)
-@click.option("-p", "--adults", type=int, default=2, show_default=True, help="Number of adults.")
+@click.option("-p", "--adults", type=click.IntRange(1), default=2, show_default=True, help="Number of adults.")
 @click.option("--child-age", "child_ages", type=click.IntRange(0, 17), multiple=True, help="Child age (repeatable).")
 @click.option("--rooms", type=click.IntRange(1), default=1, show_default=True, help="Room count.")
 @click.option("--currency", type=str, default="USD", show_default=True, help="Requested ISO 4217 currency.")
@@ -144,9 +153,9 @@ def _hotel_error(ctx, err, exc) -> None:
 @click.option("--token-enrichment-limit", type=click.IntRange(0), default=None, help="Maximum number of hotel cards to enrich.")
 @click.option("--country", type=str, default=None, help="Point-of-sale country code.")
 @click.option("--proxy", type=str, default=None, help="HTTP/SOCKS5 proxy URL.")
-@click.option("--timeout", type=int, default=90, show_default=True, help="HTTP timeout in seconds.")
-@click.option("--retries", type=int, default=2, show_default=True, help="Retries on rate limit.")
-@click.option("-l", "--limit", type=int, default=None, help="Max hotels to display.")
+@click.option("--timeout", type=click.IntRange(1), default=90, show_default=True, help="HTTP timeout in seconds.")
+@click.option("--retries", type=click.IntRange(0), default=2, show_default=True, help="Retries on rate limit.")
+@click.option("-l", "--limit", type=click.IntRange(1), default=None, help="Max hotels to display.")
 @_output_options(["table", "json", "csv", "brief"])
 @click.pass_context
 def hotels_cmd(
@@ -243,15 +252,15 @@ def hotels_cmd(
 @click.option("--query", type=str, default="", help="Original hotel name/query for destination context.")
 @click.option("--check-in", type=DATE, required=True, help="Check-in date.")
 @click.option("--check-out", type=DATE, required=True, help="Check-out date.")
-@click.option("-p", "--adults", type=int, default=2, show_default=True, help="Number of adults.")
+@click.option("-p", "--adults", type=click.IntRange(1), default=2, show_default=True, help="Number of adults.")
 @click.option("--child-age", "child_ages", type=click.IntRange(0, 17), multiple=True, help="Child age (repeatable).")
 @click.option("--rooms", type=click.IntRange(1), default=1, show_default=True, help="Room count.")
 @click.option("--currency", type=str, default="USD", show_default=True, help="Requested ISO 4217 currency.")
 @click.option("--country", type=str, default=None, help="Point-of-sale country code.")
 @click.option("--proxy", type=str, default=None, help="HTTP/SOCKS5 proxy URL.")
-@click.option("--timeout", type=int, default=90, show_default=True, help="HTTP timeout in seconds.")
-@click.option("--retries", type=int, default=2, show_default=True, help="Retries on rate limit.")
-@click.option("-l", "--limit", type=int, default=None, help="Max providers to display.")
+@click.option("--timeout", type=click.IntRange(1), default=90, show_default=True, help="HTTP timeout in seconds.")
+@click.option("--retries", type=click.IntRange(0), default=2, show_default=True, help="Retries on rate limit.")
+@click.option("-l", "--limit", type=click.IntRange(1), default=None, help="Max providers to display.")
 @_output_options(["table", "json", "brief"])
 @click.pass_context
 def hotel_prices_cmd(
@@ -300,9 +309,9 @@ def hotel_prices_cmd(
 @click.argument("hotel_token", type=str)
 @click.option("--country", type=str, default=None, help="Point-of-sale country code.")
 @click.option("--proxy", type=str, default=None, help="HTTP/SOCKS5 proxy URL.")
-@click.option("--timeout", type=int, default=90, show_default=True, help="HTTP timeout in seconds.")
-@click.option("--retries", type=int, default=2, show_default=True, help="Retries on rate limit.")
-@click.option("-l", "--limit", type=int, default=10, show_default=True, help="Max reviews to display.")
+@click.option("--timeout", type=click.IntRange(1), default=90, show_default=True, help="HTTP timeout in seconds.")
+@click.option("--retries", type=click.IntRange(0), default=2, show_default=True, help="Retries on rate limit.")
+@click.option("-l", "--limit", type=click.IntRange(1), default=10, show_default=True, help="Max reviews to display.")
 @_output_options(["table", "json", "brief"])
 @click.pass_context
 def hotel_reviews_cmd(

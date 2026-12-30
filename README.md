@@ -113,8 +113,10 @@ clean piping and `-v` for RPC debug logging on stderr.
 ## Data models
 
 `Hotel`, `HotelProvider`, `HotelSearchResult`, `HotelReview`, and `HotelReviewsResult`
-are frozen public dataclasses (see `tests/test_api_surface.py`). Prices are in the
-currency's major unit (e.g. `342` for $342).
+are mutable dataclasses. Their public fields are stable (see `tests/test_api_surface.py`).
+Prices are rounded to whole major units (e.g. `342` for $342). Nightly and stay
+prices are independent. Missing amounts and unconfirmed currencies are `None`.
+Price bounds exclude cards without a confirmed currency or the requested amount.
 
 ## Relationship to swoop-flights
 

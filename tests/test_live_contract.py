@@ -1,6 +1,6 @@
 """Live contract tests for swoop-hotels — hit the real Google Travel API.
 
-Run with ``pytest -m live`` (deselected by default). Set
+Run with ``make test-live`` or ``pytest -m live`` (deselected by default). Set
 ``SWOOP_LIVE_ARTIFACT_DIR`` to dump decoded summaries for inspection.
 """
 

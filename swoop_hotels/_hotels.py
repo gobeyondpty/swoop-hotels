@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 import re
 import time
 import urllib.parse
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+import primp
 
 # Reuse swoop-flights' RPC core: batchexecute encoding, primp impersonation,
 # country handling, and defensive error-envelope detection. TransportConfig is
@@ -18,11 +22,13 @@ from swoop.exceptions import (
     SwoopHTTPError,
     SwoopParseError,
     SwoopRateLimitError,
+    SwoopTransportError,
     SwoopUpstreamError,
 )
 from swoop.models import TransportConfig
 from swoop.rpc import _apply_country, _get_client
 
+from . import _normalize_currency
 from .models import (
     Hotel,
     HotelProvider,
@@ -146,21 +152,18 @@ def _safe_get(data: Any, path: list[Any], default: Any = None) -> Any:
 
 
 def _parse_int(value: Any) -> Optional[int]:
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        return int(round(float(value)))
-    except (TypeError, ValueError):
-        return None
+    number = _parse_float(value)
+    return round(number) if number is not None else None
 
 
 def _parse_float(value: Any) -> Optional[float]:
     if isinstance(value, bool) or value is None:
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _date_triplet(value: str) -> list[int]:
@@ -189,21 +192,33 @@ def _normalize_url(value: Any) -> Optional[str]:
     return None
 
 
-def _price_value(block: Any) -> Optional[int]:
-    if not isinstance(block, list):
-        return None
+# Only accept a standalone amount, with optional currency and US-style grouping.
+_PRICE_LABEL = re.compile(
+    r"(?:(?P<code>[A-Z]{3})\s*|(?P<symbol>[$€£¥₹])\s*)?"
+    r"(?P<amount>(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,2})?)"
+    r"(?:\s+(?P<suffix>[A-Z]{3}))?"
+)
+
+
+def _price_value(block: Any, *, currency: Optional[str] = None) -> Optional[int]:
     label = _safe_get(block, [0])
     if not isinstance(label, str):
         return None
+    match = _PRICE_LABEL.fullmatch(label.strip())
+    if match:
+        if match["suffix"] and (match["code"] or match["symbol"]):
+            return None
+        code = match["code"] or match["suffix"]
+        if currency and code and currency != code:
+            raise SwoopParseError("Conflicting hotel price currency")
     for idx in (4, 2, 1):
         value = _safe_get(block, [idx])
-        parsed = _parse_int(value)
-        if parsed is not None:
-            return parsed
-    match = re.search(r"[\d,]+", label)
-    if match:
-        return int(match.group(0).replace(",", ""))
-    return None
+        if value is not None:
+            amount = _parse_float(value)
+            return round(amount) if amount is not None and amount >= 0 else None
+    if not match:
+        return None
+    return _parse_int(match["amount"].replace(",", ""))
 
 
 def _first_image_url(value: Any) -> Optional[str]:
@@ -251,7 +266,7 @@ def _iter_wrb_entries(value: Any) -> list[list[Any]]:
 def _parse_batchexecute_response(text: str, rpc_id: Optional[str] = None) -> list[Any]:
     """Parse a TravelFrontendUi batchexecute response inner payload."""
     stripped = text[4:] if text.startswith(")]}'") else text
-    parse_errors: list[json.JSONDecodeError] = []
+    parse_errors: list[str] = []
     frames: list[Any] = []
 
     for line in stripped.splitlines():
@@ -261,15 +276,16 @@ def _parse_batchexecute_response(text: str, rpc_id: Optional[str] = None) -> lis
         try:
             chunk = json.loads(line)
         except json.JSONDecodeError as exc:
-            parse_errors.append(exc)
+            parse_errors.append(str(exc))
             continue
         for entry in _iter_wrb_entries(chunk):
-            # Collect every frame for the error-envelope scan below *before* the
-            # rpc_id filter: Google's ErrorResponse frame carries a null rpc_id
-            # (``["wrb.fr", null, null, ..., [code, ...]]``), so filtering first
-            # would drop it and mask the rejection as a parse failure.
+            # A rejection can be unscoped (null ID), but a different RPC's
+            # rejection must never determine the outcome of this request.
+            frame_id = _safe_get(entry, [1])
+            if rpc_id is not None and frame_id not in (None, rpc_id):
+                continue
             frames.append(entry)
-            if rpc_id is not None and _safe_get(entry, [1]) != rpc_id:
+            if rpc_id is not None and frame_id != rpc_id:
                 continue
             inner = _safe_get(entry, [2])
             if not isinstance(inner, str):
@@ -277,11 +293,11 @@ def _parse_batchexecute_response(text: str, rpc_id: Optional[str] = None) -> lis
             try:
                 payload = json.loads(inner)
             except json.JSONDecodeError as exc:
-                raise SwoopParseError(
-                    f"Failed to parse inner {rpc_id or 'Travel'} response JSON: {exc}"
-                ) from exc
+                parse_errors.append(f"invalid inner JSON: {exc}")
+                continue
             if not isinstance(payload, list):
-                raise SwoopParseError("Travel inner payload is not a list")
+                parse_errors.append("Travel inner payload is not a list")
+                continue
             return payload
 
     # No result payload found. Distinguish a structured Google rejection (an
@@ -358,10 +374,10 @@ def _page_payload_matches_request(
     check_in: str,
     check_out: str,
     currency: str,
+    adults: int,
 ) -> bool:
     context = _extract_context_from_universal(data)
-    context_currency = context.get("currency")
-    if isinstance(context_currency, str) and context_currency != currency:
+    if context.get("currency") != currency:
         return False
 
     m0crd_context = context.get("m0crd_context")
@@ -372,6 +388,9 @@ def _page_payload_matches_request(
     return (
         _safe_get(dates, [0]) == _date_triplet(check_in)
         and _safe_get(dates, [1]) == _date_triplet(check_out)
+        and _safe_get(dates, [2]) == adults
+        and _safe_get(dates, [3]) == 1
+        and _safe_get(m0crd_context, [13]) in (None, [])
     )
 
 
@@ -382,8 +401,13 @@ def _parse_hotels_page_html(
     check_in: str,
     check_out: str,
     currency: str,
+    adults: int = 2,
+    child_ages: Optional[list[int]] = None,
+    rooms: int = 1,
 ) -> Optional[HotelSearchResult]:
-    """Parse server-rendered Google Hotels cards when they match the request."""
+    """The landing GET only supports adult occupancy in a single room."""
+    if rooms != 1 or child_ages:
+        return None
     best: Optional[HotelSearchResult] = None
     for _, data in _extract_af_init_data(page_html):
         if not _page_payload_matches_request(
@@ -391,14 +415,13 @@ def _parse_hotels_page_html(
             check_in=check_in,
             check_out=check_out,
             currency=currency,
+            adults=adults,
         ):
             continue
-        result = parse_hotels_payload(
-            data,
-            query=query,
-            currency=currency,
-            is_complete=False,
-        )
+        try:
+            result = parse_hotels_payload(data, query=query, currency=currency, is_complete=False)
+        except SwoopParseError:
+            continue
         if best is None or len(result.hotels) > len(best.hotels):
             best = result
     return best
@@ -453,32 +476,58 @@ def _post_travel_rpc(
         "referer": page_url,
     }
 
+    text = _request_text(
+        lambda: client.post(url, content=body, headers=headers, timeout=transport.timeout),
+        transport,
+    )
+    return _parse_batchexecute_response(text, rpc_id=rpc_id)
+
+
+def _request_text(send: Callable[[], Any], transport: TransportConfig) -> str:
+    """Read only successful responses. Only rate limits consume retries."""
     for attempt in range(1 + transport.retries):
-        res = client.post(url, content=body, headers=headers, timeout=transport.timeout)
-        if res.status_code == 200:
-            return _parse_batchexecute_response(res.text, rpc_id=rpc_id)
-        if res.status_code == 429 and attempt < transport.retries:
-            delay = (2 ** attempt) + random.uniform(0, 1)
-            logger.info(
-                "HTTP 429 from Hotels RPC, retrying in %.1fs (attempt %d/%d)",
-                delay,
-                attempt + 1,
-                transport.retries,
-            )
-            time.sleep(delay)
-            continue
-        if res.status_code == 429:
+        try:
+            response = send()
+            if response.status_code == 200:
+                return response.text
+        except (TimeoutError, primp.TimeoutError) as exc:
+            raise SwoopTransportError("Google Hotels request timed out") from exc
+        if response.status_code != 429:
+            raise SwoopHTTPError(response.status_code)
+        if attempt == transport.retries:
             raise SwoopRateLimitError()
-        raise SwoopHTTPError(res.status_code)
+        delay = 2 ** attempt + random.uniform(0, 1)
+        logger.info("HTTP 429 from Hotels, retrying in %.1fs", delay)
+        time.sleep(delay)
+    raise ValueError("retries must be non-negative")
 
-    raise SwoopParseError("Hotels RPC did not return a response")
+
+def _bootstrap_page(client: Any, page_url: str, transport: TransportConfig) -> str:
+    return _request_text(
+        lambda: client.get(
+            page_url,
+            headers={"accept": "text/html", "accept-language": "en-US,en;q=0.9"},
+            timeout=transport.timeout,
+        ),
+        transport,
+    )
 
 
-def _build_occupancy(adults: int, child_ages: Optional[list[int]], rooms: int) -> list[Any]:
-    guests: list[Any] = [[3] for _ in range(adults)]
-    for age in child_ages or []:
-        guests.append([2, age])
-    return [guests, rooms]
+@dataclass(frozen=True)
+class _Occupancy:
+    adults: int
+    child_ages: Optional[list[int]]
+    rooms: int
+
+    def universal(self, *, filtered: bool = False) -> list[Any]:
+        guests: list[Any] = [[3] for _ in range(self.adults)]
+        guests.extend([2, age] for age in self.child_ages or [])
+        # Filtered searches carry rooms in the date block instead.
+        return [guests, 0 if filtered else self.rooms]
+
+    def write_context(self, filters: list[Any], check_in: str, check_out: str) -> None:
+        filters[4] = [_date_triplet(check_in), _date_triplet(check_out), self.adults, self.rooms]
+        filters[13] = [3, [list(self.child_ages)], self.rooms] if self.child_ages else None
 
 
 def _build_universal_search_payload(
@@ -496,7 +545,7 @@ def _build_universal_search_payload(
         query,
         [
             1,
-            _build_occupancy(adults, child_ages, rooms),
+            _Occupancy(adults, child_ages, rooms).universal(),
             [
                 [None, None, []],
                 [
@@ -543,7 +592,7 @@ def _build_filtered_universal_search_payload(
     place_id = context.get("place_id")
     destination_name = context.get("destination_name")
     entity_id = context.get("entity_id")
-    if not isinstance(place_id, str):
+    if not isinstance(place_id, str) or not place_id.strip():
         return None
 
     def set_slot(items: list[Any], index: int, value: Any) -> None:
@@ -610,7 +659,7 @@ def _build_filtered_universal_search_payload(
         query,
         [
             1,
-            _build_occupancy(adults, child_ages, 0),
+            _Occupancy(adults, child_ages, rooms).universal(filtered=True),
             [
                 [None, [destination], []],
                 [
@@ -782,18 +831,13 @@ def _build_hotels_results_payload(
             return None
         filters: list[Any] = [None] * 19
         filters[0] = [300, 0]
-        filters[3] = currency
         filters[16] = bounds
         filters[18] = [place_id, destination_name, entity_id]
 
     while len(filters) <= 18:
         filters.append(None)
-    filters[3] = context.get("currency") if isinstance(context.get("currency"), str) else currency
-    filters[4] = [_date_triplet(check_in), _date_triplet(check_out), adults, rooms]
-    if child_ages:
-        while len(filters) <= 13:
-            filters.append(None)
-        filters[13] = [3, [child_ages], rooms]
+    filters[3] = currency
+    _Occupancy(adults, child_ages, rooms).write_context(filters, check_in, check_out)
     return [None, filters, [1, None, 1, 1]]
 
 
@@ -804,6 +848,7 @@ def _build_hotel_detail_payload(
     check_in: str,
     check_out: str,
     adults: int = 2,
+    child_ages: Optional[list[int]] = None,
     rooms: int = 1,
     currency: str = "USD",
     hotel_entity_id: Optional[str] = None,
@@ -818,13 +863,12 @@ def _build_hotel_detail_payload(
         if not isinstance(place_id, str):
             return None
         filters: list[Any] = [None] * 19
-        filters[3] = currency
         filters[18] = [place_id, destination_name, entity_id]
 
     while len(filters) <= 18:
         filters.append(None)
-    filters[3] = context.get("currency") if isinstance(context.get("currency"), str) else currency
-    filters[4] = [_date_triplet(check_in), _date_triplet(check_out), adults, rooms]
+    filters[3] = currency
+    _Occupancy(adults, child_ages, rooms).write_context(filters, check_in, check_out)
     filters[16] = None
 
     hotel_filter: list[Any] = [None] * 14
@@ -894,8 +938,8 @@ def _parse_hotel_record(raw: list[Any], *, currency: Optional[str] = None) -> Op
     return Hotel(
         hotel_id=hotel_id,
         name=name,
-        price=_price_value(price_block),
-        total_price=_price_value(total_price_block),
+        price=_price_value(price_block, currency=currency),
+        total_price=_price_value(total_price_block, currency=currency),
         currency=currency,
         rating=rating,
         review_count=review_count,
@@ -913,6 +957,22 @@ def _parse_hotel_record(raw: list[Any], *, currency: Optional[str] = None) -> Op
     )
 
 
+def _response_currency(requested: Optional[str], *evidence: Any) -> Optional[str]:
+    """Only a response can establish the unit of its amounts."""
+    confirmed = None
+    for raw in evidence:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            code = _normalize_currency(raw)
+        except ValueError as exc:
+            raise SwoopParseError("Invalid hotel response currency") from exc
+        if (requested and code != requested) or (confirmed and code != confirmed):
+            raise SwoopParseError("Conflicting hotel response currency")
+        confirmed = code
+    return confirmed
+
+
 def parse_hotels_payload(
     data: list[Any],
     *,
@@ -920,11 +980,11 @@ def parse_hotels_payload(
     currency: Optional[str] = None,
     destination_name: Optional[str] = None,
     is_complete: bool = True,
+    deduplicate: bool = True,
 ) -> HotelSearchResult:
     """Parse an AtySUc or M0CRd payload into hotel results."""
     context = _extract_context_from_universal(data)
-    if currency is None:
-        currency = context.get("currency") if isinstance(context.get("currency"), str) else None
+    currency = _response_currency(currency, context.get("currency"), _safe_get(data, [1, 3]))
     if destination_name is None:
         destination_name = (
             context.get("destination_name")
@@ -939,18 +999,14 @@ def parse_hotels_payload(
         if hotel is None:
             continue
         key = hotel.hotel_id or hotel.name
-        if key in seen:
+        if deduplicate and key in seen:
             continue
         seen.add(key)
         hotels.append(hotel)
 
     hotel_token = context.get("hotel_token")
-    if isinstance(hotel_token, str):
-        for hotel in hotels:
-            if hotel.booking_token is not None:
-                continue
-            if len(hotels) == 1 or hotel.name == destination_name:
-                hotel.booking_token = hotel_token
+    if isinstance(hotel_token, str) and len(hotels) == 1 and hotels[0].booking_token is None:
+        hotels[0].booking_token = hotel_token
 
     return HotelSearchResult(
         hotels=hotels,
@@ -962,9 +1018,7 @@ def parse_hotels_payload(
 
 
 def _hotel_price_for_filter(hotel: Hotel, *, use_total: bool = False) -> Optional[int]:
-    if use_total:
-        return hotel.total_price if hotel.total_price is not None else hotel.price
-    return hotel.price if hotel.price is not None else hotel.total_price
+    return hotel.total_price if use_total else hotel.price
 
 
 def _hotel_sort_key(hotel: Hotel, sort_by: str) -> tuple[Any, ...]:
@@ -1073,8 +1127,8 @@ def _parse_provider_row(row: list[Any], *, currency: Optional[str] = None) -> Op
     free_cancellation = _safe_get(room, [2, 0, 8])
     return HotelProvider(
         name=name,
-        price=_price_value(nightly),
-        total_price=_price_value(total),
+        price=_price_value(nightly, currency=currency),
+        total_price=_price_value(total, currency=currency),
         currency=currency,
         url=_normalize_url(_safe_get(info, [2])),
         logo_url=_first_image_url(_safe_get(info, [3])),
@@ -1086,14 +1140,16 @@ def _parse_provider_row(row: list[Any], *, currency: Optional[str] = None) -> Op
 
 def parse_hotel_prices_payload(data: list[Any], *, currency: Optional[str] = None) -> Hotel:
     """Parse a hotel detail/pricing M0CRd payload into one Hotel with providers."""
-    currency = currency or (_safe_get(data, [1, 3]) if isinstance(_safe_get(data, [1, 3]), str) else None)
+    currency = _response_currency(
+        currency, _safe_get(data, [1, 3]), _safe_get(_extract_m0crd_context(data), [3])
+    )
     raw_hotel = _safe_get(data, [2])
     hotel = _parse_hotel_record(raw_hotel, currency=currency) if isinstance(raw_hotel, list) else None
     if hotel is None:
         hotel = Hotel(
             hotel_id="",
             name="",
-            price=_price_value(_safe_get(data, [2, 1])),
+            price=_price_value(_safe_get(data, [2, 1]), currency=currency),
             currency=currency,
         )
 
@@ -1116,12 +1172,15 @@ def _merge_seed_hotel(
     *,
     hotel_token: str,
 ) -> Hotel:
+    if seed_hotel is not None and hotel.hotel_id and not _same_hotel(hotel, seed_hotel):
+        return hotel
     if not hotel.hotel_id:
         hotel.hotel_id = seed_hotel.hotel_id if seed_hotel is not None else hotel_token
     if seed_hotel is not None:
+        if hotel.total_price is None and hotel.currency and hotel.currency == seed_hotel.currency:
+            hotel.total_price = seed_hotel.total_price
         for field_name in (
             "name",
-            "total_price",
             "rating",
             "review_count",
             "hotel_class",
@@ -1141,12 +1200,26 @@ def _merge_seed_hotel(
 
 
 def _same_hotel(left: Hotel, right: Hotel) -> bool:
-    for field_name in ("entity_id", "place_id", "hotel_id"):
+    # hotel_id may itself be a fallback (token, entity, place or even name).
+    # Compare explicit identifiers before considering an independent key.
+    matched = False
+    for field_name in ("entity_id", "place_id"):
         left_value = getattr(left, field_name)
         right_value = getattr(right, field_name)
-        if left_value and right_value and left_value == right_value:
-            return True
-    return bool(left.name and right.name and left.name.casefold() == right.name.casefold())
+        if left_value and right_value:
+            if left_value != right_value:
+                return False
+            matched = True
+
+    def property_key(hotel: Hotel) -> Optional[str]:
+        if hotel.hotel_id in (hotel.name, hotel.entity_id, hotel.place_id, hotel.booking_token):
+            return None
+        return hotel.hotel_id
+
+    left_key, right_key = property_key(left), property_key(right)
+    if left_key and right_key:
+        return left_key == right_key
+    return matched
 
 
 def _enrich_booking_tokens(
@@ -1194,32 +1267,18 @@ def _enrich_booking_tokens(
                 browser_params=browser_params,
                 transport=transport,
             )
-        except (SwoopHTTPError, SwoopParseError, SwoopRateLimitError, SwoopUpstreamError):
+            # Duplicate keys can carry different tokens. Resolve identity
+            # against every candidate before any display deduplication.
+            exact_result = parse_hotels_payload(
+                exact_data, query=hotel.name, currency=currency, is_complete=False, deduplicate=False
+            )
+        except (SwoopHTTPError, SwoopParseError, SwoopTransportError, SwoopUpstreamError):
             logger.debug("Hotel token enrichment failed for %s", hotel.name, exc_info=True)
             continue
 
-        context = _extract_context_from_universal(exact_data)
-        hotel_token = context.get("hotel_token")
-        if not isinstance(hotel_token, str):
-            continue
-
-        exact_result = parse_hotels_payload(
-            exact_data,
-            query=hotel.name,
-            currency=currency,
-            is_complete=False,
-        )
-        if not exact_result.hotels:
-            hotel.booking_token = hotel_token
-            continue
-
-        for exact_hotel in exact_result.hotels:
-            if _same_hotel(hotel, exact_hotel):
-                _merge_seed_hotel(hotel, exact_hotel, hotel_token=hotel_token)
-                break
-        else:
-            if len(exact_result.hotels) == 1:
-                _merge_seed_hotel(hotel, exact_result.hotels[0], hotel_token=hotel_token)
+        matches = [candidate for candidate in exact_result.hotels if _same_hotel(hotel, candidate)]
+        if len(matches) == 1 and matches[0].booking_token:
+            _merge_seed_hotel(hotel, matches[0], hotel_token=matches[0].booking_token)
 
     return result
 
@@ -1337,18 +1396,17 @@ def fetch_hotels(
         f"{HOTELS_PAGE_URL}?{urllib.parse.urlencode(page_params)}",
         transport.country,
     )
-    page_res = client.get(
-        page_url,
-        headers={"accept": "text/html", "accept-language": "en-US,en;q=0.9"},
-        timeout=transport.timeout,
-    )
-    browser_params = _extract_browser_params(page_res.text)
+    page_html = _bootstrap_page(client, page_url, transport)
+    browser_params = _extract_browser_params(page_html)
     page_result = _parse_hotels_page_html(
-        page_res.text,
+        page_html,
         query=query,
         check_in=check_in,
         check_out=check_out,
         currency=currency,
+        adults=adults,
+        child_ages=child_ages,
+        rooms=rooms,
     )
 
     universal_payload = _build_universal_search_payload(
@@ -1369,13 +1427,41 @@ def fetch_hotels(
         transport=transport,
     )
     context = _extract_context_from_universal(universal_data)
-    seed_result = parse_hotels_payload(
-        universal_data,
-        query=query,
-        currency=currency,
-        destination_name=context.get("destination_name") if isinstance(context.get("destination_name"), str) else None,
-        is_complete=False,
-    )
+    # Stale context may still identify the destination. Only use its cards
+    # after checking the response unit, and always request our own currency.
+    seed_result = parse_hotels_payload(universal_data, query=query, is_complete=False)
+
+    def finalize(result: HotelSearchResult) -> HotelSearchResult:
+        _response_currency(currency, result.currency)
+        if include_booking_tokens:
+            _enrich_booking_tokens(
+                client,
+                result,
+                check_in=check_in,
+                check_out=check_out,
+                adults=adults,
+                child_ages=child_ages,
+                rooms=rooms,
+                currency=currency,
+                page_url=page_url,
+                browser_params=browser_params,
+                transport=transport,
+                limit=token_enrichment_limit,
+            )
+        if any(bound is not None for bound in (min_price, max_price, min_total_price, max_total_price)):
+            result.hotels = [hotel for hotel in result.hotels if hotel.currency == currency]
+        return _filter_and_sort_hotels(
+            result,
+            sort_by=sort_by,
+            min_price=min_price,
+            max_price=max_price,
+            min_total_price=min_total_price,
+            max_total_price=max_total_price,
+            min_rating=min_rating,
+            min_hotel_class=min_hotel_class,
+            require_booking_token=require_booking_token,
+        )
+
     server_only_controls = _has_server_only_hotel_controls(
         hotel_classes=hotel_classes,
         amenities=amenities,
@@ -1386,19 +1472,14 @@ def fetch_hotels(
         special_offers=special_offers,
         eco_certified=eco_certified,
     )
-    if context.get("hotel_token") and len(seed_result.hotels) == 1 and not server_only_controls:
+    if (
+        context.get("hotel_token")
+        and len(seed_result.hotels) == 1
+        and seed_result.currency in (None, currency)
+        and not server_only_controls
+    ):
         seed_result.is_complete = True
-        return _filter_and_sort_hotels(
-            seed_result,
-            sort_by=sort_by,
-            min_price=min_price,
-            max_price=max_price,
-            min_total_price=min_total_price,
-            max_total_price=max_total_price,
-            min_rating=min_rating,
-            min_hotel_class=min_hotel_class,
-            require_booking_token=require_booking_token,
-        )
+        return finalize(seed_result)
 
     if _should_use_server_hotel_controls(
         sort_by=sort_by,
@@ -1438,8 +1519,10 @@ def fetch_hotels(
             special_offers=special_offers,
             eco_certified=eco_certified,
         )
-        filtered_result: Optional[HotelSearchResult] = None
-        if filtered_payload is not None:
+        if filtered_payload is None:
+            if server_only_controls:
+                raise SwoopParseError("Missing destination for required hotel filters")
+        else:
             try:
                 filtered_data = _post_travel_rpc(
                     client,
@@ -1449,57 +1532,22 @@ def fetch_hotels(
                     browser_params=browser_params,
                     transport=transport,
                 )
-            except (SwoopHTTPError, SwoopParseError, SwoopRateLimitError, SwoopUpstreamError):
+            except (SwoopHTTPError, SwoopParseError, SwoopTransportError, SwoopUpstreamError):
+                if server_only_controls:
+                    raise
                 logger.debug("Hotel filtered search RPC failed", exc_info=True)
             else:
                 filtered_result = parse_hotels_payload(
                     filtered_data,
                     query=query,
                     currency=currency,
-                    destination_name=context.get("destination_name")
-                    if isinstance(context.get("destination_name"), str)
-                    else None,
+                    destination_name=seed_result.destination_name,
                     is_complete=False,
                 )
+                if server_only_controls:
+                    return finalize(filtered_result)
                 if filtered_result.hotels:
                     seed_result = filtered_result
-        if server_only_controls:
-            if filtered_result is None or not filtered_result.hotels:
-                seed_result = HotelSearchResult(
-                    hotels=[],
-                    query=query,
-                    destination_name=context.get("destination_name")
-                    if isinstance(context.get("destination_name"), str)
-                    else None,
-                    currency=currency,
-                    is_complete=False,
-                )
-            if include_booking_tokens:
-                seed_result = _enrich_booking_tokens(
-                    client,
-                    seed_result,
-                    check_in=check_in,
-                    check_out=check_out,
-                    adults=adults,
-                    child_ages=child_ages,
-                    rooms=rooms,
-                    currency=currency,
-                    page_url=page_url,
-                    browser_params=browser_params,
-                    transport=transport,
-                    limit=token_enrichment_limit,
-                )
-            return _filter_and_sort_hotels(
-                seed_result,
-                sort_by=sort_by,
-                min_price=min_price,
-                max_price=max_price,
-                min_total_price=min_total_price,
-                max_total_price=max_total_price,
-                min_rating=min_rating,
-                min_hotel_class=min_hotel_class,
-                require_booking_token=require_booking_token,
-            )
 
     results_payload = _build_hotels_results_payload(
         context,
@@ -1510,94 +1558,29 @@ def fetch_hotels(
         rooms=rooms,
         currency=currency,
     )
-    if results_payload is None:
-        seed_result = _prefer_page_result(seed_result, page_result)
-        return _filter_and_sort_hotels(
-            seed_result,
-            sort_by=sort_by,
-            min_price=min_price,
-            max_price=max_price,
-            min_total_price=min_total_price,
-            max_total_price=max_total_price,
-            min_rating=min_rating,
-            min_hotel_class=min_hotel_class,
-            require_booking_token=require_booking_token,
-        )
-
-    try:
-        results_data = _post_travel_rpc(
-            client,
-            HOTEL_RESULTS_RPC,
-            results_payload,
-            page_url=page_url,
-            browser_params=browser_params,
-            transport=transport,
-        )
-    except (SwoopParseError, SwoopUpstreamError):
-        logger.debug("Hotel results RPC did not return parseable results", exc_info=True)
-        seed_result = _prefer_page_result(seed_result, page_result)
-        if include_booking_tokens:
-            seed_result = _enrich_booking_tokens(
+    if results_payload is not None:
+        try:
+            results_data = _post_travel_rpc(
                 client,
-                seed_result,
-                check_in=check_in,
-                check_out=check_out,
-                adults=adults,
-                child_ages=child_ages,
-                rooms=rooms,
-                currency=currency,
+                HOTEL_RESULTS_RPC,
+                results_payload,
                 page_url=page_url,
                 browser_params=browser_params,
                 transport=transport,
-                limit=token_enrichment_limit,
             )
-        return _filter_and_sort_hotels(
-            seed_result,
-            sort_by=sort_by,
-            min_price=min_price,
-            max_price=max_price,
-            min_total_price=min_total_price,
-            max_total_price=max_total_price,
-            min_rating=min_rating,
-            min_hotel_class=min_hotel_class,
-            require_booking_token=require_booking_token,
-        )
-
-    result = parse_hotels_payload(
-        results_data,
-        query=query,
-        currency=currency,
-        destination_name=context.get("destination_name") if isinstance(context.get("destination_name"), str) else None,
-        is_complete=True,
-    )
-    final_result = result if result.hotels else seed_result
-    final_result = _prefer_page_result(final_result, page_result)
-    if include_booking_tokens:
-        final_result = _enrich_booking_tokens(
-            client,
-            final_result,
-            check_in=check_in,
-            check_out=check_out,
-            adults=adults,
-            child_ages=child_ages,
-            rooms=rooms,
-            currency=currency,
-            page_url=page_url,
-            browser_params=browser_params,
-            transport=transport,
-            limit=token_enrichment_limit,
-        )
-    return _filter_and_sort_hotels(
-        final_result,
-        sort_by=sort_by,
-        min_price=min_price,
-        max_price=max_price,
-        min_total_price=min_total_price,
-        max_total_price=max_total_price,
-        min_rating=min_rating,
-        min_hotel_class=min_hotel_class,
-        require_booking_token=require_booking_token,
-    )
+        except (SwoopParseError, SwoopUpstreamError):
+            logger.debug("Hotel results RPC did not return parseable results", exc_info=True)
+        else:
+            result = parse_hotels_payload(
+                results_data,
+                query=query,
+                currency=currency,
+                destination_name=seed_result.destination_name,
+                is_complete=True,
+            )
+            if result.hotels:
+                return finalize(result)
+    return finalize(_prefer_page_result(seed_result, page_result))
 
 
 def fetch_hotel_prices(
@@ -1618,12 +1601,8 @@ def fetch_hotel_prices(
         f"{HOTELS_PAGE_URL}?{urllib.parse.urlencode({'q': query or hotel_token})}",
         transport.country,
     )
-    page_res = client.get(
-        page_url,
-        headers={"accept": "text/html", "accept-language": "en-US,en;q=0.9"},
-        timeout=transport.timeout,
-    )
-    browser_params = _extract_browser_params(page_res.text)
+    page_html = _bootstrap_page(client, page_url, transport)
+    browser_params = _extract_browser_params(page_html)
     universal_data = _post_travel_rpc(
         client,
         UNIVERSAL_SEARCH_RPC,
@@ -1641,7 +1620,7 @@ def fetch_hotel_prices(
         transport=transport,
     )
     context = _extract_context_from_universal(universal_data)
-    seed_result = parse_hotels_payload(universal_data, query=query, currency=currency, is_complete=False)
+    seed_result = parse_hotels_payload(universal_data, query=query, is_complete=False)
 
     seed_hotel = None
     hotel_entity_id = None
@@ -1657,12 +1636,13 @@ def fetch_hotel_prices(
         check_in=check_in,
         check_out=check_out,
         adults=adults,
+        child_ages=child_ages,
         rooms=rooms,
         currency=currency,
         hotel_entity_id=hotel_entity_id,
     )
     if detail_payload is None:
-        return Hotel(hotel_id=hotel_token, name="", currency=currency)
+        return Hotel(hotel_id=hotel_token, name="")
 
     data = _post_travel_rpc(
         client,
@@ -1684,17 +1664,13 @@ def fetch_hotel_reviews(
     """Fetch reviews for a Google Travel hotel token."""
     client = _get_client(transport.proxy, transport.impersonate)
     page_url = _apply_country(HOTELS_PAGE_URL, transport.country)
-    page_res = client.get(
-        page_url,
-        headers={"accept": "text/html", "accept-language": "en-US,en;q=0.9"},
-        timeout=transport.timeout,
-    )
+    page_html = _bootstrap_page(client, page_url, transport)
     data = _post_travel_rpc(
         client,
         HOTEL_REVIEWS_RPC,
         _build_reviews_payload(hotel_token),
         page_url=page_url,
-        browser_params=_extract_browser_params(page_res.text),
+        browser_params=_extract_browser_params(page_html),
         transport=transport,
     )
     return parse_hotel_reviews_payload(data, hotel_token=hotel_token)

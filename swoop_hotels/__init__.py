@@ -16,11 +16,13 @@ Example::
 
 from __future__ import annotations
 
+import math
+import re
+from datetime import date
 from typing import Optional
 
-# Transport + validation come from the swoop-flights core.
+# Transport configuration comes from the swoop-flights core.
 from swoop.models import TransportConfig
-from swoop._validate import validate_adults, validate_date
 
 from .models import (
     Hotel,
@@ -33,6 +35,32 @@ from .models import (
 __version__ = "0.1.0"
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _finite_number(value: object) -> bool:
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _calendar_date(value: str, field: str) -> date:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise ValueError(f"{field} must be a valid YYYY-MM-DD date")
+
+
+def _normalize_currency(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z]{3}", value.strip()):
+        raise ValueError("currency must be a three-letter code")
+    return value.strip().upper()
+
+
 def _validate_hotel_inputs(
     query: str,
     check_in: str,
@@ -40,17 +68,22 @@ def _validate_hotel_inputs(
     adults: int,
     child_ages: Optional[list[int]],
     rooms: int,
-) -> None:
-    if not query:
+    currency: str,
+) -> tuple[str, str]:
+    if not isinstance(query, str) or not query.strip():
         raise ValueError("query is required")
-    validate_date(check_in, "check_in")
-    validate_date(check_out, "check_out")
-    validate_adults(adults)
-    if rooms < 1:
-        raise ValueError("rooms must be at least 1")
-    for age in child_ages or []:
-        if age < 0 or age > 17:
-            raise ValueError("child ages must be between 0 and 17")
+    arrival = _calendar_date(check_in, "check_in")
+    if _calendar_date(check_out, "check_out") <= arrival:
+        raise ValueError("check_out must be after check_in")
+    for name, count in (("adults", adults), ("rooms", rooms)):
+        if not _is_int(count) or count < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    if child_ages is not None and (
+        not isinstance(child_ages, list)
+        or any(not _is_int(age) or not 0 <= age <= 17 for age in child_ages)
+    ):
+        raise ValueError("child ages must be integers between 0 and 17")
+    return query.strip(), _normalize_currency(currency)
 
 
 def hotels(
@@ -129,7 +162,9 @@ def hotels(
     Returns:
         A :class:`HotelSearchResult` containing hotel cards.
     """
-    _validate_hotel_inputs(query, check_in, check_out, adults, child_ages, rooms)
+    query, currency = _validate_hotel_inputs(
+        query, check_in, check_out, adults, child_ages, rooms, currency
+    )
     from ._hotels import (
         HOTEL_AMENITY_VALUES,
         HOTEL_BRAND_VALUES,
@@ -145,8 +180,8 @@ def hotels(
         ("min_total_price", min_total_price),
         ("max_total_price", max_total_price),
     ):
-        if value is not None and value < 0:
-            raise ValueError(f"{name} must be non-negative")
+        if value is not None and (not _finite_number(value) or value < 0):
+            raise ValueError(f"{name} must be finite and non-negative")
     if min_price is not None and max_price is not None and min_price > max_price:
         raise ValueError("min_price cannot exceed max_price")
     if (
@@ -155,18 +190,17 @@ def hotels(
         and min_total_price > max_total_price
     ):
         raise ValueError("min_total_price cannot exceed max_total_price")
-    if min_rating is not None and (min_rating < 0 or min_rating > 5):
+    if min_rating is not None and (not _finite_number(min_rating) or not 0 <= min_rating <= 5):
         raise ValueError("min_rating must be between 0 and 5")
-    if min_hotel_class is not None and (min_hotel_class < 0 or min_hotel_class > 5):
+    if min_hotel_class is not None and (
+        not _is_int(min_hotel_class) or not 0 <= min_hotel_class <= 5
+    ):
         raise ValueError("min_hotel_class must be between 0 and 5")
-    normalized_hotel_classes = list(hotel_classes) if hotel_classes is not None else None
-    if normalized_hotel_classes:
-        invalid_hotel_classes = [
-            value for value in normalized_hotel_classes
-            if value < 2 or value > 5
-        ]
-        if invalid_hotel_classes:
-            raise ValueError("hotel_classes must contain values between 2 and 5")
+    if hotel_classes is not None and (
+        not isinstance(hotel_classes, list)
+        or any(not _is_int(value) or not 2 <= value <= 5 for value in hotel_classes)
+    ):
+        raise ValueError("hotel_classes must contain integers between 2 and 5")
     if isinstance(amenities, str):
         raise ValueError("amenities must be a list of supported values")
     normalized_amenities = list(amenities) if amenities is not None else None
@@ -206,7 +240,9 @@ def hotels(
                 "brands must contain only supported values: "
                 f"{sorted(HOTEL_BRAND_VALUES)}"
             )
-    if token_enrichment_limit is not None and token_enrichment_limit < 0:
+    if token_enrichment_limit is not None and (
+        not _is_int(token_enrichment_limit) or token_enrichment_limit < 0
+    ):
         raise ValueError("token_enrichment_limit must be non-negative")
 
     from ._hotels import fetch_hotels
@@ -226,7 +262,7 @@ def hotels(
         max_total_price=max_total_price,
         min_rating=min_rating,
         min_hotel_class=min_hotel_class,
-        hotel_classes=normalized_hotel_classes,
+        hotel_classes=hotel_classes,
         amenities=normalized_amenities,
         property_types=normalized_property_types,
         brands=normalized_brands,
@@ -254,15 +290,17 @@ def hotel_prices(
     transport: TransportConfig = TransportConfig(),
 ) -> Hotel:
     """Fetch bookable provider prices for a hotel token."""
-    if not hotel_token:
+    if not isinstance(hotel_token, str) or not hotel_token.strip():
         raise ValueError("hotel_token is required")
-    _validate_hotel_inputs(query or hotel_token, check_in, check_out, adults, child_ages, rooms)
+    _, currency = _validate_hotel_inputs(
+        query if query != "" else hotel_token, check_in, check_out, adults, child_ages, rooms, currency
+    )
 
     from ._hotels import fetch_hotel_prices
 
     return fetch_hotel_prices(
         hotel_token,
-        query=query,
+        query=query.strip(),
         check_in=check_in,
         check_out=check_out,
         adults=adults,
@@ -279,7 +317,7 @@ def hotel_reviews(
     transport: TransportConfig = TransportConfig(),
 ) -> HotelReviewsResult:
     """Fetch reviews for a Google Travel hotel token."""
-    if not hotel_token:
+    if not isinstance(hotel_token, str) or not hotel_token.strip():
         raise ValueError("hotel_token is required")
 
     from ._hotels import fetch_hotel_reviews

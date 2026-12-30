@@ -170,9 +170,9 @@ def format_hotels_csv(
     ])
     for hotel in hotels:
         writer.writerow([
-            _s(hotel.hotel_id), _s(hotel.name), hotel.price or "", hotel.total_price or "",
-            _s(hotel.currency or result.currency), hotel.rating or "",
-            hotel.review_count or "", hotel.hotel_class or "", _s(hotel.distance),
+            _s(hotel.hotel_id), _s(hotel.name), _s(hotel.price), _s(hotel.total_price),
+            _s(hotel.currency or result.currency), _s(hotel.rating),
+            _s(hotel.review_count), _s(hotel.hotel_class), _s(hotel.distance),
             _s(hotel.booking_token), _s(hotel.place_id), _s(hotel.entity_id),
         ])
 
@@ -185,7 +185,8 @@ def format_hotels_brief(
     """Render hotel search results in compact one-line-per-hotel format."""
     hotels = list(result.hotels[:limit]) if limit else list(result.hotels)
     for i, hotel in enumerate(hotels, 1):
-        price = _format_price(hotel.total_price or hotel.price, hotel.currency or result.currency)
+        amount = hotel.total_price if hotel.total_price is not None else hotel.price
+        price = _format_price(amount, hotel.currency or result.currency)
         rating = f"{hotel.rating:.1f}" if hotel.rating is not None else "—"
         token = "token" if hotel.booking_token else "no-token"
         print(f"{i:3d}  {price:>10s}  {rating:>4s}  {token:8s}  {hotel.name}")
@@ -243,7 +244,8 @@ def format_hotel_prices_brief(
     """Render hotel provider prices in compact one-line-per-provider format."""
     providers = list(hotel.providers[:limit]) if limit else list(hotel.providers)
     for i, provider in enumerate(providers, 1):
-        price = _format_price(provider.total_price or provider.price, provider.currency or hotel.currency)
+        amount = provider.total_price if provider.total_price is not None else provider.price
+        price = _format_price(amount, provider.currency or hotel.currency)
         print(f"{i:3d}  {price:>10s}  {provider.name}")
 
 
