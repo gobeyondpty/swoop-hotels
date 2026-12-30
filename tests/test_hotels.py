@@ -481,6 +481,7 @@ def test_merge_seed_hotel_preserves_detail_prices_and_fills_identity():
         detail,
         seed_hotel,
         hotel_token="ChgI5MyhnoKIv-7JARoLL2cvMXdrN3J0MmIQAQ",
+        same_stay=True,
     )
 
     assert merged.hotel_id == "5960741009900747244"
@@ -895,6 +896,54 @@ def test_detail_occupancy_currency_and_provider_units(monkeypatch, place_only, a
     assert hotel.providers[0].total_price == 130
 
 
+@pytest.mark.parametrize(("options", "expected"), [
+    ({"adults": 3, "rooms": 2, "child_ages": [0, 17]}, None),
+    ({"adults": 3, "child_ages": [9]}, None),
+    ({"rooms": 2, "child_ages": [9]}, None),
+    ({"child_ages": [8]}, None),
+    ({"child_ages": [9], "check_in": "2026-06-02"}, None),
+    ({"child_ages": [9], "check_out": "2026-06-04"}, None),
+    ({"child_ages": [9]}, 130),
+])
+def test_detail_seed_total_requires_same_stay(monkeypatch, options, expected):
+    seed = _universal_payload()
+    seed[1][7]["404340221"][0][13] = [3, [[9]], 1]
+    client = ScriptedClient(monkeypatch, _universal(seed), _results(_detail("USD")))
+    hotel = swoop_hotels.hotel_prices(seed[1][2][5], **(DATES | options))
+    assert client.requests[1][1][4][13] == [seed[1][7]["441552390"][9]]
+    assert hotel.name == "HI New York City Hostel"
+    assert hotel.price == 65 and hotel.total_price == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("same_key", [False, True])
+def test_detail_shared_token_never_selects_an_entity(monkeypatch, reverse, same_key):
+    seed = _broad_universal_payload()
+    records = seed[1][7]
+    a, b = records["hotel_a"], records["hotel_b"]
+    a[18] = b[18] = "shared-token"
+    if same_key:
+        b[22] = a[22]
+    if reverse:
+        records["hotel_a"], records["hotel_b"] = b, a
+    client = ScriptedClient(monkeypatch, _universal(seed), _results(_detail("USD")))
+    hotel = swoop_hotels.hotel_prices("shared-token", **DATES)
+    assert client.requests[1][1][4][13] is None
+    assert hotel.hotel_id == "shared-token" and hotel.name == ""
+    assert hotel.entity_id is hotel.review_count is hotel.total_price is None
+    assert hotel.price == 65 and hotel.providers[0].total_price == 130
+
+
+def test_detail_does_not_match_name_derived_id(monkeypatch):
+    seed = _broad_universal_payload()
+    card = seed[1][7]["hotel_a"]
+    card[9] = card[22] = card[23] = None
+    ScriptedClient(monkeypatch, _universal(seed), _results(_detail("USD")))
+    hotel = swoop_hotels.hotel_prices(card[1], **DATES)
+    assert hotel.name == ""
+    assert hotel.review_count is hotel.total_price is None
+
+
 @pytest.mark.parametrize("ages", [[0, 17], None, []])
 def test_results_replaces_child_state_without_mutating_context(ages):
     base = _context()
@@ -1112,6 +1161,22 @@ def test_frame_precedence_and_rpc_isolation(inner):
         parse("\n".join([malformed, wrong, wrong_error]), UNIVERSAL_SEARCH_RPC)
 
 
+@pytest.mark.parametrize("layer", ["outer", "inner"])
+def test_frame_integer_limit_preserves_precedence(layer):
+    oversized = "[" + "9" * 5000 + "]"
+    malformed = oversized
+    if layer == "inner":
+        malformed = json.dumps([["wrb.fr", UNIVERSAL_SEARCH_RPC, oversized]])
+    rejected = _error_batchexecute(13)
+    valid = _universal(["ok"])
+    parse = _parse_batchexecute_response
+    assert parse("\n".join([malformed, rejected, valid]), UNIVERSAL_SEARCH_RPC) == ["ok"]
+    with pytest.raises(SwoopUpstreamError):
+        parse("\n".join([malformed, rejected]), UNIVERSAL_SEARCH_RPC)
+    with pytest.raises(SwoopParseError):
+        parse(malformed, UNIVERSAL_SEARCH_RPC)
+
+
 def test_callback_quoted_brackets_and_truncation():
     payload = ['quoted ] } [ " and \\ chars', {"nested": ["["]}]
     truncated = "AF_initDataCallback({key:'bad', data:[1, ["
@@ -1131,14 +1196,69 @@ def test_explicit_currency_conflicts_in_hotel_and_provider_labels():
     assert _price_value(["USD 100 EUR"]) is None
 
 
+@pytest.mark.parametrize("label", ["€65", "EUR 65 per night", "EUR 65", "65 EUR/night", "CA$65"])
+@pytest.mark.parametrize("context", ["USD", None])
+@pytest.mark.parametrize("source", ["card", "provider", "detail"])
+def test_currency_evidence_precedes_numeric_slots(label, context, source):
+    block = [label, None, 65]
+    if source == "card":
+        record = _raw_hotel()
+        record[6][2][1] = block
+        with pytest.raises(SwoopParseError, match="currency"):
+            parse_hotels_payload([None, [None, None, None, context], record], currency="USD")
+    else:
+        detail = _detail(context)
+        if source == "provider":
+            detail[2][2][0][12][4] = block
+        else:
+            detail[2][1] = block
+        with pytest.raises(SwoopParseError, match="currency"):
+            parse_hotel_prices_payload(detail, currency="USD")
+
+
+@pytest.mark.parametrize(("symbol", "code"), [
+    ("€", "EUR"), ("£", "GBP"), ("₹", "INR"), ("₪", "ILS"), ("₩", "KRW"),
+    ("₽", "RUB"), ("฿", "THB"), ("₫", "VND"), ("CA$", "CAD"), ("A$", "AUD"),
+    ("US$", "USD"), ("MX$", "MXN"),
+])
+def test_explicit_symbol_and_ambiguous_dollar(symbol, code):
+    block = [f"from {symbol}65 per night", None, 65]
+    assert _price_value(block, currency=code) == 65
+    assert _price_value(["$65", None, 65], currency=code) == 65
+    with pytest.raises(SwoopParseError, match="currency"):
+        _price_value(block, currency="USD" if code != "USD" else "CAD")
+
+
+@pytest.mark.parametrize("context", [True, False])
+def test_search_rejects_foreign_label_on_selected_card(monkeypatch, context):
+    seed = _universal_payload()
+    if not context:
+        del seed[1][7]["404340221"]
+    seed[1][7]["441552390"][6][2][1] = ["€65", None, 65]
+    ScriptedClient(monkeypatch, _universal(seed))
+    with pytest.raises(SwoopParseError, match="currency"):
+        swoop_hotels.hotels("NY", max_price=70, **DATES)
+
+
+def test_currency_evidence_in_prose_without_requested_unit():
+    assert _price_value(["USD 65 PER NIGHT", None, 65], currency="USD") == 65
+    assert _price_value(["$65 including all taxes", None, 65], currency="USD") == 65
+    for label in ("from€65", "eur 65 per night", "USD 65 / £50"):
+        detail = _detail("USD")
+        detail[2][2][0][12][5] = [label, None, 65]
+        with pytest.raises(SwoopParseError, match="currency"):
+            parse_hotel_prices_payload(detail)
+
+
 def test_seed_merge_rejects_conflicting_entity_even_with_same_key():
     original = Hotel("key", "Same name", entity_id="a", currency="USD")
     other = Hotel("key", "Same name", entity_id="b", total_price=42, currency="USD", rating=5)
-    _merge_seed_hotel(original, other, hotel_token="wrong")
+    _merge_seed_hotel(original, other, hotel_token="wrong", same_stay=True)
     assert original == Hotel("key", "Same name", entity_id="a", currency="USD")
 
 
-def test_property_key_alone_can_confirm_enrichment(monkeypatch):
+@pytest.mark.parametrize(("seed_adults", "expected_total"), [(2, 130), (3, None)])
+def test_property_key_alone_can_confirm_enrichment(monkeypatch, seed_adults, expected_total):
     broad = _broad_universal_payload()
     source = broad[1][7]["hotel_a"]
     source[6][2][8] = source[9] = source[23] = None
@@ -1146,13 +1266,14 @@ def test_property_key_alone_can_confirm_enrichment(monkeypatch):
     candidate = exact[1][7]["441552390"]
     candidate[9] = candidate[23] = candidate[18] = None
     candidate[22] = source[22]
+    exact[1][7]["404340221"][0][4][2] = seed_adults
     ScriptedClient(monkeypatch, _universal(broad), _results([]), _universal(exact))
     result = swoop_hotels.hotels(
         "NY", **DATES, include_booking_tokens=True, require_booking_token=True, token_enrichment_limit=1,
     )
     assert len(result.hotels) == 1
     assert result.hotels[0].booking_token == exact[1][2][5]
-    assert result.hotels[0].total_price == 130
+    assert result.hotels[0].total_price == expected_total
 
 
 @pytest.mark.parametrize("required_filter", [True, False])

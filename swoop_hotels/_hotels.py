@@ -192,9 +192,38 @@ def _normalize_url(value: Any) -> Optional[str]:
     return None
 
 
+# Look for units even in prose surrounding a structured numeric amount.
+# Restrict embedded codes to currency tokens so "PER NIGHT" is not a unit.
+_CURRENCY_CODES = frozenset("""
+    AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BOV BRL BSD BTN BWP BYN BZD
+    CAD CDF CHE CHF CHW CLF CLP CNY COP COU CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL
+    GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD
+    KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO
+    NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD
+    SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD USN UYI UYU UYW UZS VED VES VND VUV
+    WST XAF XAG XAU XBA XBB XBC XBD XCD XCG XDR XOF XPD XPF XPT XSU XTS XUA XXX YER ZAR ZMW ZWG
+""".split())
+# A plain dollar sign or yen/yuan sign needs response context.
+_CURRENCY_SYMBOLS = {
+    "€": "EUR", "£": "GBP", "₹": "INR", "₪": "ILS", "₩": "KRW", "₽": "RUB",
+    "฿": "THB", "₫": "VND", "₱": "PHP", "₺": "TRY", "₴": "UAH", "₦": "NGN",
+    "₲": "PYG", "₡": "CRC", "₸": "KZT", "₾": "GEL", "₼": "AZN", "֏": "AMD",
+    "US$": "USD", "CA$": "CAD", "C$": "CAD", "A$": "AUD", "AU$": "AUD",
+    "MX$": "MXN", "NZ$": "NZD", "HK$": "HKD", "NT$": "TWD", "R$": "BRL",
+    "S$": "SGD", "SG$": "SGD", "AR$": "ARS", "CL$": "CLP", "CO$": "COP",
+    "CN¥": "CNY", "JP¥": "JPY",
+}
+_SYMBOL_PATTERN = "|".join(re.escape(symbol) for symbol in _CURRENCY_SYMBOLS)
+# Mixed-case words in prose (e.g. "all taxes") are not ISO codes. Also
+# recognize lowercase codes directly before an amount or as a final suffix.
+_LABEL_UNIT = re.compile(
+    r"(?<![A-Za-z])(?:[A-Z]{3}(?![A-Za-z])|[A-Za-z]{3}(?=\s*(?:[0-9]|$)))"
+    rf"|{_SYMBOL_PATTERN}"
+)
+
 # Only accept a standalone amount, with optional currency and US-style grouping.
 _PRICE_LABEL = re.compile(
-    r"(?:(?P<code>[A-Z]{3})\s*|(?P<symbol>[$€£¥₹])\s*)?"
+    rf"(?:(?P<code>[A-Z]{{3}})\s*|(?P<symbol>[$¥]|{_SYMBOL_PATTERN})\s*)?"
     r"(?P<amount>(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,2})?)"
     r"(?:\s+(?P<suffix>[A-Z]{3}))?"
 )
@@ -205,12 +234,13 @@ def _price_value(block: Any, *, currency: Optional[str] = None) -> Optional[int]
     if not isinstance(label, str):
         return None
     match = _PRICE_LABEL.fullmatch(label.strip())
-    if match:
-        if match["suffix"] and (match["code"] or match["symbol"]):
-            return None
-        code = match["code"] or match["suffix"]
-        if currency and code and currency != code:
-            raise SwoopParseError("Conflicting hotel price currency")
+    if currency:
+        for unit in _LABEL_UNIT.findall(label):
+            code = _CURRENCY_SYMBOLS.get(unit, unit.upper())
+            if code != currency and (match or code in _CURRENCY_CODES):
+                raise SwoopParseError("Conflicting hotel price currency")
+    if match and match["suffix"] and (match["code"] or match["symbol"]):
+        return None
     for idx in (4, 2, 1):
         value = _safe_get(block, [idx])
         if value is not None:
@@ -275,7 +305,7 @@ def _parse_batchexecute_response(text: str, rpc_id: Optional[str] = None) -> lis
             continue
         try:
             chunk = json.loads(line)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError) as exc:
             parse_errors.append(str(exc))
             continue
         for entry in _iter_wrb_entries(chunk):
@@ -292,7 +322,7 @@ def _parse_batchexecute_response(text: str, rpc_id: Optional[str] = None) -> lis
                 continue
             try:
                 payload = json.loads(inner)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, ValueError) as exc:
                 parse_errors.append(f"invalid inner JSON: {exc}")
                 continue
             if not isinstance(payload, list):
@@ -380,17 +410,8 @@ def _page_payload_matches_request(
     if context.get("currency") != currency:
         return False
 
-    m0crd_context = context.get("m0crd_context")
-    if not isinstance(m0crd_context, list):
-        return False
-
-    dates = _safe_get(m0crd_context, [4])
-    return (
-        _safe_get(dates, [0]) == _date_triplet(check_in)
-        and _safe_get(dates, [1]) == _date_triplet(check_out)
-        and _safe_get(dates, [2]) == adults
-        and _safe_get(dates, [3]) == 1
-        and _safe_get(m0crd_context, [13]) in (None, [])
+    return _Occupancy(adults, None, 1).matches_context(
+        context.get("m0crd_context"), check_in, check_out
     )
 
 
@@ -525,9 +546,22 @@ class _Occupancy:
         # Filtered searches carry rooms in the date block instead.
         return [guests, 0 if filtered else self.rooms]
 
+    def date_block(self, check_in: str, check_out: str) -> list[Any]:
+        return [_date_triplet(check_in), _date_triplet(check_out), self.adults, self.rooms]
+
+    def child_block(self) -> Optional[list[Any]]:
+        return [3, [list(self.child_ages)], self.rooms] if self.child_ages else None
+
     def write_context(self, filters: list[Any], check_in: str, check_out: str) -> None:
-        filters[4] = [_date_triplet(check_in), _date_triplet(check_out), self.adults, self.rooms]
-        filters[13] = [3, [list(self.child_ages)], self.rooms] if self.child_ages else None
+        filters[4] = self.date_block(check_in, check_out)
+        filters[13] = self.child_block()
+
+    def matches_context(self, filters: Any, check_in: str, check_out: str) -> bool:
+        children = _safe_get(filters, [13])
+        return (
+            _safe_get(filters, [4]) == self.date_block(check_in, check_out)
+            and (None if children == [] else children) == self.child_block()
+        )
 
 
 def _build_universal_search_payload(
@@ -913,7 +947,9 @@ def _hotel_id(raw: list[Any]) -> str:
     return ""
 
 
-def _parse_hotel_record(raw: list[Any], *, currency: Optional[str] = None) -> Optional[Hotel]:
+def _parse_hotel_record(
+    raw: list[Any], *, currency: Optional[str], requested_currency: Optional[str],
+) -> Optional[Hotel]:
     name = _safe_get(raw, [1])
     if not isinstance(name, str):
         return None
@@ -921,13 +957,15 @@ def _parse_hotel_record(raw: list[Any], *, currency: Optional[str] = None) -> Op
     coords = _safe_get(raw, [2, 0])
     latitude = _parse_float(_safe_get(coords, [0]))
     longitude = _parse_float(_safe_get(coords, [1]))
-    price_block = _safe_get(raw, [6, 2, 1])
-    total_price_block = None
-    for path in ([6, 2, 9], [6, 2, 17], [6, 2, 8]):
-        candidate = _safe_get(raw, path)
-        if _price_value(candidate) is not None:
-            total_price_block = candidate
-            break
+    price = total_price = None
+    # A stale destination seed may supply identity, never prices in another unit.
+    if not currency or not requested_currency or currency == requested_currency:
+        expected = currency or requested_currency
+        price = _price_value(_safe_get(raw, [6, 2, 1]), currency=expected)
+        for path in ([6, 2, 9], [6, 2, 17], [6, 2, 8]):
+            total_price = _price_value(_safe_get(raw, path), currency=expected)
+            if total_price is not None:
+                break
     rating = _parse_float(_safe_get(raw, [7, 0, 0]))
     review_count = _parse_int(_safe_get(raw, [7, 0, 1]))
 
@@ -938,8 +976,8 @@ def _parse_hotel_record(raw: list[Any], *, currency: Optional[str] = None) -> Op
     return Hotel(
         hotel_id=hotel_id,
         name=name,
-        price=_price_value(price_block, currency=currency),
-        total_price=_price_value(total_price_block, currency=currency),
+        price=price,
+        total_price=total_price,
         currency=currency,
         rating=rating,
         review_count=review_count,
@@ -981,10 +1019,15 @@ def parse_hotels_payload(
     destination_name: Optional[str] = None,
     is_complete: bool = True,
     deduplicate: bool = True,
+    allow_stale_currency: bool = False,
 ) -> HotelSearchResult:
     """Parse an AtySUc or M0CRd payload into hotel results."""
     context = _extract_context_from_universal(data)
-    currency = _response_currency(currency, context.get("currency"), _safe_get(data, [1, 3]))
+    # Keep destination metadata from stale seeds. _parse_hotel_record
+    # discards their amounts when the response unit differs.
+    confirmed = _response_currency(
+        None if allow_stale_currency else currency, context.get("currency"), _safe_get(data, [1, 3])
+    )
     if destination_name is None:
         destination_name = (
             context.get("destination_name")
@@ -995,7 +1038,7 @@ def parse_hotels_payload(
     hotels: list[Hotel] = []
     seen: set[str] = set()
     for raw in _extract_hotel_records(data):
-        hotel = _parse_hotel_record(raw, currency=currency)
+        hotel = _parse_hotel_record(raw, currency=confirmed, requested_currency=currency)
         if hotel is None:
             continue
         key = hotel.hotel_id or hotel.name
@@ -1012,7 +1055,7 @@ def parse_hotels_payload(
         hotels=hotels,
         query=query,
         destination_name=destination_name,
-        currency=currency,
+        currency=confirmed,
         is_complete=is_complete,
     )
 
@@ -1106,7 +1149,9 @@ def _provider_price_container(row: list[Any]) -> Any:
     return None
 
 
-def _parse_provider_row(row: list[Any], *, currency: Optional[str] = None) -> Optional[HotelProvider]:
+def _parse_provider_row(
+    row: list[Any], *, currency: Optional[str], requested_currency: Optional[str],
+) -> Optional[HotelProvider]:
     info = _safe_get(row, [0])
     name = _safe_get(info, [0])
     if not isinstance(name, str):
@@ -1122,13 +1167,14 @@ def _parse_provider_row(row: list[Any], *, currency: Optional[str] = None) -> Op
         nightly = room_nightly if _price_value(room_nightly) is not None else nightly
         total = room_total if _price_value(room_total) is not None else total
 
+    expected = currency or requested_currency
     provider_id = _safe_get(info, [1])
     room_name = _safe_get(room, [0])
     free_cancellation = _safe_get(room, [2, 0, 8])
     return HotelProvider(
         name=name,
-        price=_price_value(nightly, currency=currency),
-        total_price=_price_value(total, currency=currency),
+        price=_price_value(nightly, currency=expected),
+        total_price=_price_value(total, currency=expected),
         currency=currency,
         url=_normalize_url(_safe_get(info, [2])),
         logo_url=_first_image_url(_safe_get(info, [3])),
@@ -1140,17 +1186,19 @@ def _parse_provider_row(row: list[Any], *, currency: Optional[str] = None) -> Op
 
 def parse_hotel_prices_payload(data: list[Any], *, currency: Optional[str] = None) -> Hotel:
     """Parse a hotel detail/pricing M0CRd payload into one Hotel with providers."""
-    currency = _response_currency(
+    confirmed = _response_currency(
         currency, _safe_get(data, [1, 3]), _safe_get(_extract_m0crd_context(data), [3])
     )
     raw_hotel = _safe_get(data, [2])
-    hotel = _parse_hotel_record(raw_hotel, currency=currency) if isinstance(raw_hotel, list) else None
+    hotel = None
+    if isinstance(raw_hotel, list):
+        hotel = _parse_hotel_record(raw_hotel, currency=confirmed, requested_currency=currency)
     if hotel is None:
         hotel = Hotel(
             hotel_id="",
             name="",
-            price=_price_value(_safe_get(data, [2, 1]), currency=currency),
-            currency=currency,
+            price=_price_value(_safe_get(data, [2, 1]), currency=confirmed or currency),
+            currency=confirmed,
         )
 
     providers: list[HotelProvider] = []
@@ -1159,7 +1207,7 @@ def parse_hotel_prices_payload(data: list[Any], *, currency: Optional[str] = Non
         for row in raw_providers:
             if not isinstance(row, list):
                 continue
-            provider = _parse_provider_row(row, currency=currency)
+            provider = _parse_provider_row(row, currency=confirmed, requested_currency=currency)
             if provider is not None:
                 providers.append(provider)
     hotel.providers = providers
@@ -1171,13 +1219,14 @@ def _merge_seed_hotel(
     seed_hotel: Optional[Hotel],
     *,
     hotel_token: str,
+    same_stay: bool = False,
 ) -> Hotel:
     if seed_hotel is not None and hotel.hotel_id and not _same_hotel(hotel, seed_hotel):
         return hotel
     if not hotel.hotel_id:
         hotel.hotel_id = seed_hotel.hotel_id if seed_hotel is not None else hotel_token
     if seed_hotel is not None:
-        if hotel.total_price is None and hotel.currency and hotel.currency == seed_hotel.currency:
+        if same_stay and hotel.total_price is None and hotel.currency and hotel.currency == seed_hotel.currency:
             hotel.total_price = seed_hotel.total_price
         for field_name in (
             "name",
@@ -1278,7 +1327,12 @@ def _enrich_booking_tokens(
 
         matches = [candidate for candidate in exact_result.hotels if _same_hotel(hotel, candidate)]
         if len(matches) == 1 and matches[0].booking_token:
-            _merge_seed_hotel(hotel, matches[0], hotel_token=matches[0].booking_token)
+            _merge_seed_hotel(
+                hotel, matches[0], hotel_token=matches[0].booking_token,
+                same_stay=_Occupancy(adults, child_ages, rooms).matches_context(
+                    _extract_m0crd_context(exact_data), check_in, check_out
+                ),
+            )
 
     return result
 
@@ -1429,7 +1483,9 @@ def fetch_hotels(
     context = _extract_context_from_universal(universal_data)
     # Stale context may still identify the destination. Only use its cards
     # after checking the response unit, and always request our own currency.
-    seed_result = parse_hotels_payload(universal_data, query=query, is_complete=False)
+    seed_result = parse_hotels_payload(
+        universal_data, query=query, currency=currency, is_complete=False, allow_stale_currency=True,
+    )
 
     def finalize(result: HotelSearchResult) -> HotelSearchResult:
         _response_currency(currency, result.currency)
@@ -1620,15 +1676,18 @@ def fetch_hotel_prices(
         transport=transport,
     )
     context = _extract_context_from_universal(universal_data)
-    seed_result = parse_hotels_payload(universal_data, query=query, is_complete=False)
-
-    seed_hotel = None
-    hotel_entity_id = None
-    for hotel in seed_result.hotels:
-        if hotel.booking_token == hotel_token or hotel.hotel_id == hotel_token:
-            seed_hotel = hotel
-            hotel_entity_id = hotel.entity_id
-            break
+    seed_result = parse_hotels_payload(
+        universal_data, query=query, currency=currency, is_complete=False,
+        deduplicate=False, allow_stale_currency=True,
+    )
+    # A token or display key can occur on multiple entities. Never narrow
+    # the detail request or inherit metadata from an arbitrary first card.
+    matches = [
+        candidate for candidate in seed_result.hotels
+        if candidate.booking_token == hotel_token
+        or (candidate.hotel_id == hotel_token and candidate.hotel_id != candidate.name)
+    ]
+    seed_hotel = matches[0] if len(matches) == 1 else None
 
     detail_payload = _build_hotel_detail_payload(
         context,
@@ -1639,7 +1698,7 @@ def fetch_hotel_prices(
         child_ages=child_ages,
         rooms=rooms,
         currency=currency,
-        hotel_entity_id=hotel_entity_id,
+        hotel_entity_id=seed_hotel.entity_id if seed_hotel else None,
     )
     if detail_payload is None:
         return Hotel(hotel_id=hotel_token, name="")
@@ -1653,7 +1712,12 @@ def fetch_hotel_prices(
         transport=transport,
     )
     hotel = parse_hotel_prices_payload(data, currency=currency)
-    return _merge_seed_hotel(hotel, seed_hotel, hotel_token=hotel_token)
+    return _merge_seed_hotel(
+        hotel, seed_hotel, hotel_token=hotel_token,
+        same_stay=_Occupancy(adults, child_ages, rooms).matches_context(
+            context.get("m0crd_context"), check_in, check_out
+        ),
+    )
 
 
 def fetch_hotel_reviews(
